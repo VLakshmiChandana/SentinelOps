@@ -1,0 +1,17 @@
+{
+  "name": "sentinelops",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SentinelOps — Production AI Incident & Outage Command Center powered by GPT-5.6 (Luna, Terra, Sol)",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "db:migrate": "npm --prefix server run db:migrate",
+    "db:seed": "npm --prefix server run db:seed",
+    "db:reset": "rm -f data/sentinelops.db data/sentinelops.db-* && npm run db:migrate && npm run db:seed",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "start": "npm --prefix server run start",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "typecheck": "npm --prefix server run typecheck && npm --prefix client run typecheck"
+  }
+}
