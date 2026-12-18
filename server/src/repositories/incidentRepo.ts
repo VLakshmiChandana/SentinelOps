@@ -40,6 +40,8 @@ export interface IncidentListRow {
   reference_url: string | null;
   reference_date: string | null;
   root_cause_class: string | null;
+  split_from_incident_id?: string | null;
+  split_from_incident_key?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -184,14 +186,153 @@ export const incidentRepo = {
   listAlerts(workspaceId: string, incidentId: string) {
     const rows = getDb()
       .prepare(
-        `SELECT * FROM alerts WHERE workspace_id = ? AND incident_id = ? ORDER BY last_seen_at DESC`
+        `SELECT a.*,
+          (SELECT COUNT(*) FROM alert_occurrences o WHERE o.alert_id = a.id) AS stored_occurrence_count
+         FROM alerts a
+         WHERE a.workspace_id = ? AND a.incident_id = ?
+         ORDER BY a.last_seen_at DESC`
       )
       .all(workspaceId, incidentId) as Array<Record<string, unknown>>;
-    return rows.map((r): Record<string, unknown> & { labels: Record<string, unknown>; raw_payload: Record<string, unknown> } => ({
+    return rows.map((r): Record<string, unknown> => ({
       ...r,
       labels: safeJsonParse<Record<string, unknown>>(r.labels_json as string, {}),
       raw_payload: safeJsonParse<Record<string, unknown>>(r.raw_payload_json as string, {}),
+      match_tokens: safeJsonParse<Array<{ field: string; raw: string; normalized: string }>>(
+        (r.match_tokens_json as string) || '[]',
+        []
+      ),
+      stored_occurrence_count: Number(r.stored_occurrence_count ?? 0),
     }));
+  },
+
+  findAlertById(workspaceId: string, alertId: string) {
+    const row = getDb()
+      .prepare('SELECT * FROM alerts WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, alertId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      ...row,
+      labels: safeJsonParse<Record<string, unknown>>(row.labels_json as string, {}),
+      raw_payload: safeJsonParse<Record<string, unknown>>(row.raw_payload_json as string, {}),
+      match_tokens: safeJsonParse<Array<{ field: string; raw: string; normalized: string }>>(
+        (row.match_tokens_json as string) || '[]',
+        []
+      ),
+    };
+  },
+
+  insertAlertOccurrence(
+    db: Database.Database,
+    params: {
+      workspaceId: string;
+      alertId: string;
+      incidentId: string;
+      idempotencyKey?: string | null;
+      severity: Severity;
+      title: string;
+      message: string;
+      rawPayload: unknown;
+      receivedAt: string;
+    }
+  ) {
+    const id = newId();
+    db.prepare(
+      `INSERT INTO alert_occurrences (id, workspace_id, alert_id, incident_id, idempotency_key, severity, title, message, raw_payload_json, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      params.workspaceId,
+      params.alertId,
+      params.incidentId,
+      params.idempotencyKey ?? null,
+      params.severity,
+      params.title,
+      params.message,
+      JSON.stringify(params.rawPayload ?? {}),
+      params.receivedAt
+    );
+    return id;
+  },
+
+  listAlertOccurrences(workspaceId: string, alertId: string, limit = 50) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = getDb()
+      .prepare(
+        `SELECT id, alert_id, incident_id, idempotency_key, severity, title, message, raw_payload_json, received_at
+         FROM alert_occurrences
+         WHERE workspace_id = ? AND alert_id = ?
+         ORDER BY received_at DESC
+         LIMIT ?`
+      )
+      .all(workspaceId, alertId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...r,
+      raw_payload: safeJsonParse<Record<string, unknown>>(r.raw_payload_json as string, {}),
+    }));
+  },
+
+  findActiveDedupExclusion(
+    db: Database.Database,
+    workspaceId: string,
+    sourceFingerprint: string,
+    source: string,
+    titleNorm: string
+  ) {
+    return db
+      .prepare(
+        `SELECT e.*,
+          si.incident_key AS source_incident_key, si.status AS source_status,
+          ti.incident_key AS target_incident_key, ti.status AS target_status
+         FROM dedup_exclusions e
+         JOIN incidents si ON si.id = e.source_incident_id
+         JOIN incidents ti ON ti.id = e.target_incident_id
+         WHERE e.workspace_id = ?
+           AND e.source_fingerprint = ?
+           AND lower(e.match_source) = lower(?)
+           AND e.match_title_norm = ?
+           AND (e.scope = 'permanent_workspace' OR si.status != 'resolved')
+         ORDER BY e.created_at DESC
+         LIMIT 1`
+      )
+      .get(workspaceId, sourceFingerprint, source, titleNorm) as
+      | (Record<string, unknown> & {
+          id: string;
+          source_incident_id: string;
+          target_incident_id: string;
+          source_incident_key: string;
+          target_incident_key: string;
+          source_status: string;
+          target_status: string;
+          source_fingerprint: string;
+          override_fingerprint: string;
+          scope: 'open_incident' | 'permanent_workspace';
+          reason: string;
+        })
+      | undefined;
+  },
+
+  listDedupExclusionsForIncident(workspaceId: string, incidentId: string) {
+    return getDb()
+      .prepare(
+        `SELECT e.*,
+          si.incident_key AS source_incident_key, si.status AS source_status,
+          ti.incident_key AS target_incident_key, ti.status AS target_status
+         FROM dedup_exclusions e
+         JOIN incidents si ON si.id = e.source_incident_id
+         JOIN incidents ti ON ti.id = e.target_incident_id
+         WHERE e.workspace_id = ? AND (e.source_incident_id = ? OR e.target_incident_id = ?)
+         ORDER BY e.created_at DESC`
+      )
+      .all(workspaceId, incidentId, incidentId) as Array<Record<string, unknown>>;
+  },
+
+  deleteDedupExclusion(workspaceId: string, exclusionId: string) {
+    const existing = getDb()
+      .prepare('SELECT * FROM dedup_exclusions WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, exclusionId) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+    getDb().prepare('DELETE FROM dedup_exclusions WHERE workspace_id = ? AND id = ?').run(workspaceId, exclusionId);
+    return existing;
   },
 
   listTimeline(workspaceId: string, incidentId: string) {

@@ -32,6 +32,7 @@ export const incidentController = {
     if (!incident) throw Errors.notFound('Incident');
 
     const alerts = incidentRepo.listAlerts(wsId, incident.id);
+    const dedupExclusions = incidentRepo.listDedupExclusionsForIncident(wsId, incident.id);
     const timeline = incidentRepo.listTimeline(wsId, incident.id);
     const investigations = investigationRepo.listByIncident(wsId, incident.id);
     const deployments = incident.service_id
@@ -49,6 +50,7 @@ export const incidentController = {
       incident,
       allowedTransitions: ALLOWED_TRANSITIONS[incident.status],
       alerts,
+      dedupExclusions,
       timeline,
       investigations,
       deployments,
@@ -57,6 +59,31 @@ export const incidentController = {
       postmortem,
       statusUpdates,
     });
+  },
+
+  listAlertOccurrences(req: Request, res: Response) {
+    const wsId = req.user!.workspaceId;
+    const alert = incidentRepo.findAlertById(wsId, req.params.id);
+    if (!alert) throw Errors.notFound('Alert');
+    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    const occurrences = incidentRepo.listAlertOccurrences(wsId, req.params.id, Number.isFinite(limit) ? limit : 50);
+    res.json({ alertId: req.params.id, occurrences });
+  },
+
+  splitAlert(req: Request, res: Response) {
+    const out = alertIngestionService.splitAlert(req.user!, req.params.id, {
+      reason: req.body.reason,
+      scope: req.body.scope,
+      severity: req.body.severity,
+      title: req.body.title,
+      createExclusion: req.body.createExclusion,
+    });
+    res.status(201).json(out);
+  },
+
+  revokeDedupExclusion(req: Request, res: Response) {
+    const out = alertIngestionService.revokeDedupExclusion(req.user!, req.params.id);
+    res.json(out);
   },
 
   createManual(req: Request, res: Response) {

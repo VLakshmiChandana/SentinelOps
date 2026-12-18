@@ -14,12 +14,23 @@ import {
   Clock,
   CheckCircle2,
   Download,
+  GitBranch,
+  ShieldCheck,
+  ShieldOff,
+  ChevronDown,
+  ChevronUp,
+  Info,
+  ExternalLink,
+  Layers,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import type {
   AlertItem,
+  AlertOccurrence,
+  DedupExclusion,
+  DedupStrategy,
   DeploymentItem,
   IncidentItem,
   IncidentStatus,
@@ -41,6 +52,7 @@ interface DetailPayload {
   incident: IncidentItem;
   allowedTransitions: IncidentStatus[];
   alerts: AlertItem[];
+  dedupExclusions?: DedupExclusion[];
   timeline: TimelineEvent[];
   investigations: InvestigationItem[];
   deployments: DeploymentItem[];
@@ -51,6 +63,29 @@ interface DetailPayload {
 }
 
 const LIFECYCLE: IncidentStatus[] = ['triggered', 'acknowledged', 'investigating', 'mitigated', 'resolved'];
+
+const STRATEGY_META: Record<DedupStrategy, { label: string; badge: string }> = {
+  initial_trigger: {
+    label: 'Initial trigger',
+    badge: 'bg-gold-300/15 text-gold-700 dark:text-gold-300 border-gold-300/35',
+  },
+  explicit_fingerprint: {
+    label: 'Explicit fingerprint',
+    badge: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35',
+  },
+  normalized_signature: {
+    label: 'Normalized signature',
+    badge: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35',
+  },
+  split_override: {
+    label: 'Split-guard routed',
+    badge: 'bg-burnt-500/15 text-burnt-700 dark:text-burnt-300 border-burnt-500/35',
+  },
+  manual_split: {
+    label: 'Split out',
+    badge: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/35',
+  },
+};
 
 export function IncidentDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -63,8 +98,24 @@ export function IncidentDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState('');
+  const [splitAlertId, setSplitAlertId] = useState<string | null>(null);
+  const [splitReason, setSplitReason] = useState('');
+  const [splitScope, setSplitScope] = useState<'open_incident' | 'permanent_workspace'>('open_incident');
+  const [splitBanner, setSplitBanner] = useState<{ newIncidentId: string; newIncidentKey: string; alertTitle: string } | null>(null);
+  const [expandedOcc, setExpandedOcc] = useState<Record<string, boolean>>({});
+  const [occurrencesByAlert, setOccurrencesByAlert] = useState<Record<string, AlertOccurrence[]>>({});
+  const [loadingOcc, setLoadingOcc] = useState<Record<string, boolean>>({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusModalOpen, setStatusModalOpen] = useState(false);
+
+  useEffect(() => {
+    setSplitAlertId(null);
+    setSplitReason('');
+    setSplitScope('open_incident');
+    setSplitBanner(null);
+    setExpandedOcc({});
+    setOccurrencesByAlert({});
+  }, [id]);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -124,6 +175,7 @@ export function IncidentDetailPage() {
   }
 
   const { incident, allowedTransitions, alerts, timeline, investigations, deployments, suspectDeployment, matchedRunbook, postmortem } = data;
+  const dedupExclusions = data.dedupExclusions ?? [];
   const ackSla = formatSlaCountdown(incident.sla_ack_due_at, incident.acknowledged_at);
   const resSla = formatSlaCountdown(incident.sla_resolve_due_at, incident.resolved_at);
   const currentIdx = LIFECYCLE.indexOf(incident.status);
@@ -206,6 +258,70 @@ export function IncidentDetailPage() {
     }
   };
 
+  const toggleOccurrences = async (alertId: string) => {
+    const nextOpen = !expandedOcc[alertId];
+    setExpandedOcc((prev) => ({ ...prev, [alertId]: nextOpen }));
+    if (nextOpen && !occurrencesByAlert[alertId] && !loadingOcc[alertId]) {
+      setLoadingOcc((prev) => ({ ...prev, [alertId]: true }));
+      try {
+        const res = await api.get<{ alertId: string; occurrences: AlertOccurrence[] }>(`/api/v1/alerts/${alertId}/occurrences`);
+        setOccurrencesByAlert((prev) => ({ ...prev, [alertId]: res.occurrences }));
+      } catch (err) {
+        toast({ kind: 'error', title: 'Failed to load occurrence history', description: (err as Error).message });
+      } finally {
+        setLoadingOcc((prev) => ({ ...prev, [alertId]: false }));
+      }
+    }
+  };
+
+  const confirmSplitAlert = async (alert: AlertItem) => {
+    setBusyAction(`split-${alert.id}`);
+    try {
+      const res = await api.post<{ newIncident: IncidentItem; exclusion: DedupExclusion | null }>(
+        `/api/v1/alerts/${alert.id}/split`,
+        {
+          reason: splitReason.trim() || undefined,
+          scope: splitScope,
+          createExclusion: true,
+        }
+      );
+      setSplitAlertId(null);
+      setSplitReason('');
+      setSplitScope('open_incident');
+      setSplitBanner({
+        newIncidentId: res.newIncident.id,
+        newIncidentKey: res.newIncident.incident_key,
+        alertTitle: alert.title,
+      });
+      toast({
+        kind: 'success',
+        title: `Split into ${res.newIncident.incident_key}`,
+        description:
+          splitScope === 'permanent_workspace'
+            ? 'Permanent no-re-merge guard active across workspace.'
+            : `No-re-merge guard pinned while ${incident.incident_key} remains open.`,
+      });
+      await load();
+    } catch (err) {
+      toast({ kind: 'error', title: 'Split failed', description: (err as Error).message });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const revokeExclusion = async (exclusionId: string) => {
+    setBusyAction(`rev-${exclusionId}`);
+    try {
+      await api.delete(`/api/v1/dedup-exclusions/${exclusionId}`);
+      toast({ kind: 'info', title: 'No-re-merge guard revoked' });
+      await load();
+    } catch (err) {
+      toast({ kind: 'error', title: 'Failed to revoke guard', description: (err as Error).message });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const downloadPmMarkdown = () => {
     if (!postmortem) return;
     const md = `# ${postmortem.title}\n\n## Executive Summary\n${postmortem.executive_summary}\n\n## Root Cause\n${postmortem.root_cause}\n\n## Impact\n${postmortem.impact_details}\n\n## Detection\n${postmortem.detection_notes}\n\n## Timeline\n${postmortem.timeline_markdown}\n\n## What Went Well\n${postmortem.what_went_well.map((x) => `- ${x}`).join('\n')}\n\n## What Went Wrong\n${postmortem.what_went_wrong.map((x) => `- ${x}`).join('\n')}\n\n## Lessons Learned\n${postmortem.lessons_learned.map((x) => `- ${x}`).join('\n')}\n`;
@@ -256,6 +372,15 @@ export function IncidentDetailPage() {
                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-burnt-500/15 text-burnt-700 dark:text-burnt-300 border border-burnt-500/30">
                   REPLAY
                 </span>
+              )}
+              {incident.split_from_incident_id && incident.split_from_incident_key && (
+                <Link
+                  to={`/incidents/${incident.split_from_incident_id}`}
+                  className="inline-flex items-center gap-1 text-[10.5px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35 hover:underline"
+                >
+                  <GitBranch className="w-3 h-3" />
+                  Split from {incident.split_from_incident_key} ↗
+                </Link>
               )}
             </div>
             <h1 className="text-xl lg:text-2xl font-semibold tracking-tight text-ink leading-snug">{incident.title}</h1>
@@ -351,34 +476,264 @@ export function IncidentDetailPage() {
 
           {tab === 'alerts' && (
             <div className="space-y-3">
-              {alerts.map((a) => (
-                <div key={a.id} className="card p-4 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <SeverityBadge severity={a.severity} />
-                      <span className="font-mono text-[11px] uppercase px-2 py-0.5 rounded bg-subtle text-inkMuted">
-                        {a.source}
-                      </span>
-                      <span className="font-mono text-[11px] text-emerald-400">×{a.occurrence_count} occurrences</span>
-                    </div>
-                    <span className="text-[11px] text-inkFaint font-mono">last seen {timeAgo(a.last_seen_at)}</span>
+              {splitBanner && (
+                <div className="card p-3.5 border-emerald-500/40 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-ink">
+                      Split <span className="font-semibold">{splitBanner.alertTitle}</span> into{' '}
+                      <span className="font-mono font-semibold text-emerald-400">{splitBanner.newIncidentKey}</span>.
+                    </span>
                   </div>
-                  <h3 className="text-sm font-semibold text-ink">{a.title}</h3>
-                  <p className="text-xs text-inkMuted leading-relaxed">{a.message}</p>
-                  {a.stack_trace && (
-                    <pre className="p-3 rounded-lg bg-surface border border-line font-mono text-[11px] text-rose-400/90 overflow-x-auto leading-relaxed">
-                      {a.stack_trace}
-                    </pre>
-                  )}
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {Object.entries(a.labels).map(([k, v]) => (
-                      <span key={k} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-subtle border border-line text-inkFaint">
-                        {k}={String(v)}
-                      </span>
-                    ))}
+                  <div className="flex items-center gap-2">
+                    <Link
+                      to={`/incidents/${splitBanner.newIncidentId}`}
+                      onClick={() => setSplitBanner(null)}
+                      className="btn-primary text-xs py-1 px-2.5"
+                    >
+                      Open {splitBanner.newIncidentKey} <ExternalLink className="w-3 h-3" />
+                    </Link>
+                    <button onClick={() => setSplitBanner(null)} className="text-xs text-inkMuted hover:text-ink px-1.5">
+                      Dismiss
+                    </button>
                   </div>
                 </div>
-              ))}
+              )}
+
+              {alerts.length > 1 && (
+                <div className="card px-4 py-3 border-gold-300/30 bg-gold-300/[0.06] flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <Layers className="w-4 h-4 text-accent mt-0.5 shrink-0" />
+                    <div className="text-xs leading-relaxed">
+                      <span className="font-semibold text-ink">
+                        Explainable deduplication · {alerts.length} alert streams grouped
+                      </span>{' '}
+                      <span className="font-mono text-[11px] text-inkMuted">
+                        ({incident.alert_count} firings · {incident.dedup_saved_count} suppressed)
+                      </span>
+                      <p className="text-inkMuted mt-0.5">
+                        Each stream shows the exact rule and pre-hash tokens that matched it. Split any mis-merged alert in one click with a scoped no-re-merge guard.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {alerts.map((a) => {
+                const strat = STRATEGY_META[a.dedup_strategy ?? 'initial_trigger'] ?? STRATEGY_META.initial_trigger;
+                const isSole = alerts.length <= 1;
+                const isSplitOpen = splitAlertId === a.id;
+                const isOccOpen = Boolean(expandedOcc[a.id]);
+                const occList = occurrencesByAlert[a.id] ?? [];
+                const storedCount = a.stored_occurrence_count ?? 1;
+                const tokens = a.match_tokens ?? [];
+
+                return (
+                  <div key={a.id} className="card p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <SeverityBadge severity={a.severity} />
+                        <span className="font-mono text-[11px] uppercase px-2 py-0.5 rounded bg-subtle text-inkMuted">
+                          {a.source}
+                        </span>
+                        <span className={`font-mono text-[10.5px] px-2 py-0.5 rounded border ${strat.badge}`}>
+                          {strat.label}
+                        </span>
+                        <span className="font-mono text-[11px] text-emerald-400">×{a.occurrence_count} occurrences</span>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[11px] text-inkFaint font-mono">last seen {timeAgo(a.last_seen_at)}</span>
+                        {canWrite && (
+                          <button
+                            type="button"
+                            disabled={isSole || busyAction === `split-${a.id}`}
+                            title={isSole ? 'Cannot split the only remaining alert group on this incident' : 'Split this alert stream into a new incident'}
+                            onClick={() => {
+                              setSplitAlertId(isSplitOpen ? null : a.id);
+                              setSplitReason('');
+                              setSplitScope('open_incident');
+                            }}
+                            className={`inline-flex items-center gap-1.5 text-[11.5px] font-medium px-2.5 py-1 rounded-md border transition-colors ${
+                              isSole
+                                ? 'bg-subtle border-line text-inkFaint cursor-not-allowed opacity-60'
+                                : isSplitOpen
+                                  ? 'bg-amber-500/20 border-amber-500/45 text-amber-700 dark:text-amber-300'
+                                  : 'bg-surface border-line text-ink hover:border-amber-500/45 hover:text-amber-700 dark:hover:text-amber-300'
+                            }`}
+                          >
+                            <GitBranch className="w-3.5 h-3.5" />
+                            {isSole ? 'Sole alert' : isSplitOpen ? 'Cancel split' : 'Split'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isSplitOpen && (
+                      <div className="p-3.5 rounded-lg bg-surface border border-amber-500/35 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
+                            <GitBranch className="w-3.5 h-3.5 text-amber-400" />
+                            Split into a new canonical incident
+                          </span>
+                          <span className="font-mono text-[10.5px] text-inkFaint">
+                            moves ×{a.occurrence_count} firings + history
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          value={splitReason}
+                          onChange={(e) => setSplitReason(e.target.value)}
+                          placeholder="Reason (optional) — e.g. Unrelated ClickHouse export glitch, separate owner"
+                          className="w-full rounded-md bg-panel border border-line px-3 py-1.5 text-xs text-ink placeholder:text-inkFaint focus:outline-none focus:border-gold-300/50"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-1.5 text-[11px] flex-wrap">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span className="text-inkMuted mr-1">No-re-merge guard:</span>
+                            <button
+                              type="button"
+                              onClick={() => setSplitScope('open_incident')}
+                              className={`px-2 py-1 rounded border font-mono text-[10.5px] transition-colors ${
+                                splitScope === 'open_incident'
+                                  ? 'bg-gold-300/15 border-gold-300/50 text-gold-700 dark:text-gold-300 font-semibold'
+                                  : 'bg-panel border-line text-inkMuted hover:text-ink'
+                              }`}
+                            >
+                              While {incident.incident_key} is open
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSplitScope('permanent_workspace')}
+                              className={`px-2 py-1 rounded border font-mono text-[10.5px] transition-colors ${
+                                splitScope === 'permanent_workspace'
+                                  ? 'bg-gold-300/15 border-gold-300/50 text-gold-700 dark:text-gold-300 font-semibold'
+                                  : 'bg-panel border-line text-inkMuted hover:text-ink'
+                              }`}
+                            >
+                              Permanent workspace rule
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSplitAlertId(null)}
+                              className="btn-secondary text-xs py-1 px-2.5"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction === `split-${a.id}`}
+                              onClick={() => void confirmSplitAlert(a)}
+                              className="btn-primary text-xs py-1 px-3"
+                            >
+                              {busyAction === `split-${a.id}` ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <GitBranch className="w-3.5 h-3.5" />
+                              )}
+                              Confirm Split
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink">{a.title}</h3>
+                      <p className="text-xs text-inkMuted leading-relaxed mt-1">{a.message}</p>
+                    </div>
+
+                    {/* Why it was grouped */}
+                    <div className="rounded-lg bg-surface border border-line px-3 py-2.5 space-y-2">
+                      <div className="flex items-start gap-2 text-[11.5px]">
+                        <Info className="w-3.5 h-3.5 text-accent mt-0.5 shrink-0" />
+                        <div className="space-y-0.5 min-w-0">
+                          <span className="font-semibold text-ink">Why it was grouped:</span>{' '}
+                          <span className="text-inkMuted">{a.match_reason || 'Opened incident as primary trigger alert.'}</span>
+                        </div>
+                      </div>
+                      {tokens.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pl-5">
+                          {tokens.map((tok, idx) => {
+                            const changed = tok.raw.trim().toLowerCase() !== tok.normalized.trim().toLowerCase();
+                            return (
+                              <span
+                                key={`${tok.field}-${idx}`}
+                                title={changed ? `Raw: ${tok.raw} → Normalized: ${tok.normalized}` : `${tok.field}: ${tok.raw}`}
+                                className="inline-flex items-center gap-1 font-mono text-[10px] px-2 py-0.5 rounded bg-subtle border border-line text-inkMuted max-w-full"
+                              >
+                                <span className="text-inkFaint">{tok.field}=</span>
+                                <span className="truncate max-w-[460px] text-ink">{tok.normalized}</span>
+                                {changed && <span className="text-amber-600 dark:text-amber-400 shrink-0">(norm)</span>}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-5 font-mono text-[10px] text-inkFaint">
+                        <span>fp: {a.fingerprint}</span>
+                        {a.original_fingerprint && a.original_fingerprint !== a.fingerprint && (
+                          <span className="text-amber-600 dark:text-amber-400">was: {a.original_fingerprint}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {a.stack_trace && (
+                      <pre className="p-3 rounded-lg bg-surface border border-line font-mono text-[11px] text-rose-400/90 overflow-x-auto leading-relaxed">
+                        {a.stack_trace}
+                      </pre>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(a.labels).map(([k, v]) => (
+                          <span key={k} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-subtle border border-line text-inkFaint">
+                            {k}={String(v)}
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void toggleOccurrences(a.id)}
+                        className="inline-flex items-center gap-1 text-[11px] font-mono text-inkMuted hover:text-ink transition-colors"
+                      >
+                        <History className="w-3 h-3 text-accent" />
+                        Occurrence history ({storedCount} stored)
+                        {isOccOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+
+                    {isOccOpen && (
+                      <div className="rounded-lg bg-surface border border-line p-3 space-y-2">
+                        {loadingOcc[a.id] ? (
+                          <div className="flex items-center gap-2 text-xs text-inkMuted py-1">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading preserved payloads…
+                          </div>
+                        ) : occList.length === 0 ? (
+                          <p className="text-xs text-inkFaint">No individual occurrence records stored yet.</p>
+                        ) : (
+                          occList.map((occ) => (
+                            <div key={occ.id} className="border-b border-line last:border-b-0 pb-2 last:pb-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
+                                <span className="text-inkFaint">{formatTimestamp(occ.received_at)}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-subtle text-inkMuted">{occ.severity}</span>
+                                {occ.idempotency_key && (
+                                  <span className="px-1.5 py-0.5 rounded bg-subtle text-inkFaint">key: {occ.idempotency_key}</span>
+                                )}
+                              </div>
+                              <p className="text-xs text-ink leading-snug">{occ.message}</p>
+                              <pre className="text-[10px] font-mono text-inkMuted bg-panel border border-line rounded px-2.5 py-1.5 overflow-x-auto">
+                                {JSON.stringify(occ.raw_payload)}
+                              </pre>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -620,6 +975,52 @@ export function IncidentDetailPage() {
                 {incident.fingerprint}
               </div>
             </div>
+            {dedupExclusions.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-line">
+                <label className="label-xs flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  No-Re-Merge Guards ({dedupExclusions.length})
+                </label>
+                <div className="space-y-2">
+                  {dedupExclusions.map((ex) => {
+                    const expired = ex.scope === 'open_incident' && ex.source_status === 'resolved';
+                    return (
+                      <div key={ex.id} className="rounded bg-surface border border-line p-2 space-y-1 text-[11px]">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-mono text-[10px] text-ink">
+                            {ex.source_incident_key} ≠ {ex.target_incident_key}
+                          </span>
+                          <span
+                            className={`font-mono text-[9.5px] px-1.5 py-0.5 rounded border ${
+                              expired
+                                ? 'bg-subtle border-line text-inkFaint'
+                                : ex.scope === 'permanent_workspace'
+                                  ? 'bg-burnt-500/15 border-burnt-500/35 text-burnt-700 dark:text-burnt-300'
+                                  : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {expired ? 'expired' : ex.scope === 'permanent_workspace' ? 'permanent' : 'open window'}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[10px] text-inkFaint truncate" title={ex.match_title_norm}>
+                          {ex.match_source}: {ex.match_title_norm}
+                        </p>
+                        {canWrite && (
+                          <button
+                            type="button"
+                            disabled={busyAction === `rev-${ex.id}`}
+                            onClick={() => void revokeExclusion(ex.id)}
+                            className="inline-flex items-center gap-1 text-[10px] text-rose-400 hover:underline pt-0.5"
+                          >
+                            <ShieldOff className="w-3 h-3" /> Revoke guard
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {incident.tags.length > 0 && (
               <div>
                 <label className="label-xs block mb-1.5">Tags</label>

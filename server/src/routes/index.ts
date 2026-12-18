@@ -29,7 +29,7 @@ router.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
       service: 'sentinelops-api',
-      version: '1.0.0',
+      version: '1.1.0',
       aiMode: aiRouterService.getMode(),
       uptimeSec: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
@@ -42,7 +42,7 @@ router.get('/health', (_req, res) => {
 router.get('/openapi.json', (_req, res) => {
   res.json({
     openapi: '3.1.0',
-    info: { title: 'SentinelOps API', version: '1.0.0', description: 'AI Incident & Outage Command Center API' },
+    info: { title: 'SentinelOps API', version: '1.1.0', description: 'AI Incident & Outage Command Center API' },
     paths: {
       '/api/health': { get: { summary: 'Liveness & DB readiness check' } },
       '/api/v1/auth/login': { post: { summary: 'Email/password session login' } },
@@ -54,6 +54,9 @@ router.get('/openapi.json', (_req, res) => {
       '/api/v1/incidents/{id}/transition': { post: { summary: 'Strict state-machine status transition' } },
       '/api/v1/incidents/{id}/investigate': { post: { summary: 'Queue 3-tier GPT-5.6 Luna→Terra→Sol investigation' } },
       '/api/v1/incidents/{id}/postmortem': { post: { summary: 'Generate blameless postmortem via GPT-5.6 Terra' } },
+      '/api/v1/alerts/{id}/occurrences': { get: { summary: 'List preserved per-firing alert occurrence payloads' } },
+      '/api/v1/alerts/{id}/split': { post: { summary: 'Split grouped alert into a new incident with optional re-merge guard' } },
+      '/api/v1/dedup-exclusions/{id}': { delete: { summary: 'Revoke a split-exclusion re-merge guard' } },
       '/api/v1/webhooks/alerts/{workspaceSlug}': { post: { summary: 'HMAC-SHA256 verified idempotent alert webhook' } },
       '/api/v1/simulator/trigger': { post: { summary: 'Trigger realistic multi-alert production outage' } },
       '/api/v1/telemetry': { get: { summary: 'GPT-5.6 FinOps cost, latency & savings telemetry' } },
@@ -208,6 +211,24 @@ router.post(
   ),
   asyncHandler(incidentController.publishStatusUpdate)
 );
+
+// Explainable Dedup: Alert Occurrences, 1-Click Split & Exclusion Guards
+router.get('/v1/alerts/:id/occurrences', asyncHandler(incidentController.listAlertOccurrences));
+router.post(
+  '/v1/alerts/:id/split',
+  requireRole('admin', 'oncall'),
+  validateBody(
+    z.object({
+      reason: z.string().max(400).optional(),
+      scope: z.enum(['open_incident', 'permanent_workspace']).default('open_incident'),
+      severity: z.enum(['P0', 'P1', 'P2', 'P3']).optional(),
+      title: z.string().min(3).max(240).optional(),
+      createExclusion: z.boolean().default(true),
+    })
+  ),
+  asyncHandler(incidentController.splitAlert)
+);
+router.delete('/v1/dedup-exclusions/:id', requireRole('admin', 'oncall'), asyncHandler(incidentController.revokeDedupExclusion));
 
 // Outage Simulator
 router.get('/v1/simulator/scenarios', asyncHandler(incidentController.listScenarios));

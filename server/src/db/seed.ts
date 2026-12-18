@@ -639,46 +639,96 @@ diff --git a/sql/clickhouse_features.sql b/sql/clickhouse_features.sql
       insFts.run(i.id, DEMO_WORKSPACE_ID, i.key, i.title, i.summary, i.rc ?? '', [...i.tags, i.refLabel, i.rcClass].join(' '));
     }
 
-    // 9. Alerts
+    // 9. Alerts (with explainable dedup metadata & preserved firing occurrences)
     const insAlert = db.prepare(
-      `INSERT INTO alerts (id, workspace_id, incident_id, service_id, idempotency_key, fingerprint, source, title, severity, message, stack_trace, labels_json, raw_payload_json, occurrence_count, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO alerts (
+        id, workspace_id, incident_id, service_id, idempotency_key, fingerprint, original_fingerprint,
+        dedup_strategy, match_reason, match_tokens_json,
+        source, title, severity, message, stack_trace, labels_json, raw_payload_json, occurrence_count, first_seen_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insOcc = db.prepare(
+      `INSERT INTO alert_occurrences (id, workspace_id, alert_id, incident_id, idempotency_key, severity, title, message, raw_payload_json, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     insAlert.run(
       'alt_2050_1', DEMO_WORKSPACE_ID, inc2050, 'svc_edge_proxy', 'cf-fl2-99104',
-      incidents[0].fp, 'prometheus',
+      incidents[0].fp, incidents[0].fp,
+      'initial_trigger',
+      `Opened INC-2050 as primary trigger (no open incident matched fingerprint ${incidents[0].fp.slice(0, 16)}…).`,
+      JSON.stringify([
+        { field: 'fingerprint', raw: incidents[0].fp, normalized: incidents[0].fp },
+        { field: 'service', raw: 'edge-proxy-fl2', normalized: 'edge-proxy-fl2' },
+        { field: 'source', raw: 'prometheus', normalized: 'prometheus' },
+      ]),
+      'prometheus',
       'FL2 Rust proxy worker panic: feature limit exceeded (248 > 200)', 'P0',
       '19.6% of global HTTP/3 requests returning 500 Internal Server Error every 5-minute config propagation cycle.',
       `thread 'fl2-worker-14' panicked at src/bots/feature_loader.rs:22:5:\nassertion failed: rows.len() <= MAX_BOT_FEATURES: feature limit exceeded: 248\nnote: run with \`RUST_BACKTRACE=1\` environment variable to display a backtrace`,
       JSON.stringify({ env: 'production', engine: 'fl2-rust', rows_received: 248, cap: 200, generator: 'clickhouse-5m' }),
       JSON.stringify({ alertname: 'FL2FeatureFilePanic', rows: 248 }), 16, ago(16), ago(1)
     );
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2050_1', inc2050, 'cf-fl2-99104', 'P0', 'FL2 Rust proxy worker panic: feature limit exceeded (248 > 200)', 'Initial wave on fl2-worker-14 (ord-01): 11.4% HTTP/3 500 after config pull bot-features-1763464800.bin.', JSON.stringify({ worker: 'fl2-worker-14', pop: 'ord-01', err_pct: 11.4, rows: 248 }), ago(16));
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2050_1', inc2050, null, 'P0', 'FL2 Rust proxy worker panic: feature limit exceeded (248 > 200)', 'Cycle +5m on fl2-worker-29 (fra-02): 16.8% HTTP/3 500 across 142 POPs.', JSON.stringify({ worker: 'fl2-worker-29', pop: 'fra-02', err_pct: 16.8, rows: 248 }), ago(11));
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2050_1', inc2050, null, 'P0', 'FL2 Rust proxy worker panic: feature limit exceeded (248 > 200)', 'Cycle +15m on fl2-worker-07 (sin-01): 19.6% global HTTP/3 500 Internal Server Error.', JSON.stringify({ worker: 'fl2-worker-07', pop: 'sin-01', err_pct: 19.6, rows: 248 }), ago(1));
+
     insAlert.run(
       'alt_2050_2', DEMO_WORKSPACE_ID, inc2050, 'svc_clickhouse', 'ch-meta-44021',
-      incidents[0].fp, 'datadog',
+      incidents[0].fp, incidents[0].fp,
+      'explicit_fingerprint',
+      `Matched explicit correlation fingerprint "${incidents[0].fp}" supplied by datadog (ClickHouse metadata emitter). Split if unrelated.`,
+      JSON.stringify([
+        { field: 'fingerprint', raw: incidents[0].fp, normalized: incidents[0].fp },
+        { field: 'service', raw: 'clickhouse-meta', normalized: 'clickhouse-meta' },
+        { field: 'source', raw: 'datadog', normalized: 'datadog' },
+        { field: 'title', raw: 'ClickHouse bot-feature export payload size doubled (124 KB → 252 KB)', normalized: 'clickhouse bot-feature export payload size doubled (<val> → <val>)' },
+      ]),
+      'datadog',
       'ClickHouse bot-feature export payload size doubled (124 KB → 252 KB)', 'P0',
       '5-minute metadata query emitted duplicate feature entries immediately after GRANT SELECT rollout on shard-group-b.',
       `WARN duplicate key detected in exported artifact bot-features-1763464800.bin (248 rows, 124 unique)`,
       JSON.stringify({ cluster: 'clickhouse-meta', unique_rows: 124, emitted_rows: 248 }),
       JSON.stringify({ bytes: 258048 }), 8, ago(17), ago(2)
     );
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2050_2', inc2050, 'ch-meta-44021', 'P0', 'ClickHouse bot-feature export payload size doubled (124 KB → 252 KB)', 'First doubled export observed on shard-group-b (124 unique → 248 emitted rows, 258,048 bytes).', JSON.stringify({ shard: 'shard-group-b', unique_rows: 124, emitted_rows: 248, bytes: 258048 }), ago(17));
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2050_2', inc2050, null, 'P0', 'ClickHouse bot-feature export payload size doubled (124 KB → 252 KB)', 'Re-confirmed on cron cycle #8: duplicate join rows still present (258,048 bytes).', JSON.stringify({ shard: 'shard-group-b', cycle: 8, emitted_rows: 248, bytes: 258048 }), ago(2));
+
     insAlert.run(
       'alt_2049_1', DEMO_WORKSPACE_ID, inc2049, 'svc_dns_enactor', 'aws-dns-101925',
-      incidents[1].fp, 'datadog',
+      incidents[1].fp, incidents[1].fp,
+      'initial_trigger',
+      `Opened INC-2049 as primary trigger (no open incident matched fingerprint ${incidents[1].fp.slice(0, 16)}…).`,
+      JSON.stringify([
+        { field: 'fingerprint', raw: incidents[1].fp, normalized: incidents[1].fp },
+        { field: 'service', raw: 'dns-enactor', normalized: 'dns-enactor' },
+        { field: 'source', raw: 'datadog', normalized: 'datadog' },
+      ]),
+      'datadog',
       'NXDOMAIN / empty answer set for dynamodb.us-east-1.internal', 'P0',
       'All regional probes report 0 A/AAAA records for DynamoDB endpoint. Enactor-2 logged stale plan apply concurrently with Enactor-1 cleanup.',
       `DnsResolutionError: queryA ENODATA dynamodb.us-east-1.internal\n  at internal/enactor/apply.go:57 (PutRecordSet)\n  at internal/enactor/cleanup.go:61 (DeleteByGenerationBefore)`,
       JSON.stringify({ region: 'us-east-1', endpoint: 'dynamodb.us-east-1.internal', enactors: 3 }),
       JSON.stringify({ record_count: 0 }), 19, ago(48), ago(3)
     );
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2049_1', inc2049, 'aws-dns-101925', 'P0', 'NXDOMAIN / empty answer set for dynamodb.us-east-1.internal', 'Probe iad-az1 returned ENODATA (0 A/AAAA records) after Enactor-1 cleanup cycle.', JSON.stringify({ az: 'iad-az1', record_count: 0 }), ago(48));
+
     insAlert.run(
       'alt_2048_1', DEMO_WORKSPACE_ID, inc2048, 'svc_waf', 'waf-rsc-120525',
-      incidents[2].fp, 'prometheus',
+      incidents[2].fp, incidents[2].fp,
+      'initial_trigger',
+      `Opened INC-2048 as primary trigger (no open incident matched fingerprint ${incidents[2].fp.slice(0, 16)}…).`,
+      JSON.stringify([
+        { field: 'fingerprint', raw: incidents[2].fp, normalized: incidents[2].fp },
+        { field: 'service', raw: 'waf-rules-engine', normalized: 'waf-rules-engine' },
+        { field: 'source', raw: 'prometheus', normalized: 'prometheus' },
+      ]),
+      'prometheus',
       'WAF Rules Engine 5xx elevated to 2.8% in eu-west-1 after killswitch toggle', 'P1',
       'Internal testing tool killswitch activated via global config push 8b2c519.',
       `WafEvalError: nil rule handler for disabled test_tool_v1 in rsc_mitigation pipeline`,
       JSON.stringify({ region: 'eu-west-1', commit: '8b2c519' }), JSON.stringify({ error_rate: 0.028 }), 9, ago(9), ago(1)
     );
+    insOcc.run(newId(), DEMO_WORKSPACE_ID, 'alt_2048_1', inc2048, 'waf-rsc-120525', 'P1', 'WAF Rules Engine 5xx elevated to 2.8% in eu-west-1 after killswitch toggle', 'eu-west-1 WAF 5xx jumped 0.02% → 2.8% following config push 8b2c519.', JSON.stringify({ region: 'eu-west-1', commit: '8b2c519', error_rate: 0.028 }), ago(9));
 
     // 10. Timeline Events
     const insTl = db.prepare(

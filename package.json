@@ -1,6 +1,6 @@
 {
   "name": "sentinelops",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "SentinelOps — Production AI Incident & Outage Command Center powered by GPT-5.6 (Luna, Terra, Sol)",
   "scripts": {

@@ -106,6 +106,8 @@ export interface IncidentItem {
   reference_url?: string | null;
   reference_date?: string | null;
   root_cause_class?: string | null;
+  split_from_incident_id?: string | null;
+  split_from_incident_key?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -143,6 +145,19 @@ export interface BenchmarkItem {
   scenario_id: string;
 }
 
+export type DedupStrategy =
+  | 'initial_trigger'
+  | 'explicit_fingerprint'
+  | 'normalized_signature'
+  | 'split_override'
+  | 'manual_split';
+
+export interface MatchToken {
+  field: string;
+  raw: string;
+  normalized: string;
+}
+
 export interface AlertItem {
   id: string;
   source: string;
@@ -151,11 +166,46 @@ export interface AlertItem {
   message: string;
   stack_trace: string;
   fingerprint: string;
+  original_fingerprint?: string | null;
+  dedup_strategy?: DedupStrategy;
+  match_reason?: string;
+  match_tokens?: MatchToken[];
   idempotency_key: string | null;
   labels: Record<string, unknown>;
   occurrence_count: number;
+  stored_occurrence_count?: number;
   first_seen_at: string;
   last_seen_at: string;
+}
+
+export interface AlertOccurrence {
+  id: string;
+  alert_id: string;
+  incident_id: string;
+  idempotency_key: string | null;
+  severity: Severity;
+  title: string;
+  message: string;
+  raw_payload: Record<string, unknown>;
+  received_at: string;
+}
+
+export interface DedupExclusion {
+  id: string;
+  source_incident_id: string;
+  target_incident_id: string;
+  source_incident_key: string;
+  target_incident_key: string;
+  source_status?: IncidentStatus;
+  target_status?: IncidentStatus;
+  source_fingerprint: string;
+  override_fingerprint: string;
+  match_source: string;
+  match_title_norm: string;
+  scope: 'open_incident' | 'permanent_workspace';
+  reason: string;
+  created_by_name: string;
+  created_at: string;
 }
 
 export interface TimelineEvent {

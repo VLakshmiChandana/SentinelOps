@@ -13,6 +13,7 @@ services:
       - sentinelops_pgdata:/var/lib/postgresql/data
       - ./server/src/db/postgres/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
       - ./server/src/db/postgres/002_regions_and_dataset.sql:/docker-entrypoint-initdb.d/002_regions_and_dataset.sql:ro
+      - ./server/src/db/postgres/003_explainable_dedup.sql:/docker-entrypoint-initdb.d/003_explainable_dedup.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sentinelops -d sentinelops"]
       interval: 10s
